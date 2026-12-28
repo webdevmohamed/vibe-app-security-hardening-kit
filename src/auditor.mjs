@@ -46,24 +46,29 @@ function collectRlsEnabledTables(sqlFiles) {
   return enabled;
 }
 
-function scanSqlFile(relPath, content, rlsEnabledTables, findings) {
-  const createTableRe = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?["`]?([a-zA-Z0-9_]+)["`]?/gi;
-  let match;
-  while ((match = createTableRe.exec(content)) !== null) {
-    const tableName = match[1];
-    if (!rlsEnabledTables.has(tableName.toLowerCase())) {
-      findings.push({
-        ruleId: 'SUPA-001',
-        severity: 'CRITICAL',
-        file: relPath,
-        line: lineNumberAt(content, match.index),
-        title: `Supabase table "${tableName}" created without Row Level Security (RLS)`,
-        detail: 'Unprotected public tables can be read or modified via the Supabase anon key (CVE-2025-48757 pattern).',
-        patchRef: 'patches/supabase/01_rls_hardening.sql',
-      });
+function scanSqlFile(relPath, content, rlsEnabledTables, projectUsesSupabase, findings) {
+  const fileLooksSupabase = projectUsesSupabase || /supabase|auth\.uid\(|CREATE\s+POLICY|\bpublic\./i.test(relPath + '\n' + content);
+
+  if (fileLooksSupabase) {
+    const createTableRe = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?["`]?([a-zA-Z0-9_]+)["`]?/gi;
+    let match;
+    while ((match = createTableRe.exec(content)) !== null) {
+      const tableName = match[1];
+      if (!rlsEnabledTables.has(tableName.toLowerCase())) {
+        findings.push({
+          ruleId: 'SUPA-001',
+          severity: 'CRITICAL',
+          file: relPath,
+          line: lineNumberAt(content, match.index),
+          title: `Supabase table "${tableName}" created without Row Level Security (RLS)`,
+          detail: 'Unprotected public tables can be read or modified via the Supabase anon key (CVE-2025-48757 pattern).',
+          patchRef: 'patches/supabase/01_rls_hardening.sql',
+        });
+      }
     }
   }
 
+  let match;
   const permissivePolicyRe = /CREATE\s+POLICY[\s\S]{0,220}?(?:USING|WITH\s+CHECK)\s*\(\s*true\s*\)/gi;
   while ((match = permissivePolicyRe.exec(content)) !== null) {
     findings.push({
@@ -247,13 +252,16 @@ export function auditDirectory(targetDir) {
 
   const sqlEntries = fileEntries.filter((e) => e.ext === '.sql');
   const rlsEnabledTables = collectRlsEnabledTables(sqlEntries);
+  const projectUsesSupabase = fileEntries.some(
+    (e) => /supabase/i.test(e.relPath) || /supabase/i.test(e.content)
+  );
   const findings = [];
 
   for (const { filePath, relPath, ext, content } of fileEntries) {
     scanSecretsAndEnv(relPath, content, findings);
 
     if (ext === '.sql') {
-      scanSqlFile(relPath, content, rlsEnabledTables, findings);
+      scanSqlFile(relPath, content, rlsEnabledTables, projectUsesSupabase, findings);
     } else if (path.basename(filePath) === 'composer.json') {
       scanComposerJson(relPath, content, findings);
     } else if (['.ts', '.tsx', '.js', '.mjs', '.cjs', '.jsx', '.php'].includes(ext)) {
