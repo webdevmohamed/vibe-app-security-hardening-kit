@@ -1,0 +1,45 @@
+# Hardened Production Docker Compose Reference
+# Enforces non-root execution, dropped capabilities, internal DB isolation, and healthchecks.
+
+services:
+  app:
+    image: node:22-alpine
+    user: "1000:1000"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      NODE_ENV: production
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - backend_private
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    # Note: NO public host port mapping — DB is reachable only on backend_private
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - backend_private
+
+networks:
+  backend_private:
+    driver: bridge
+    internal: true

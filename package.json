@@ -1,0 +1,18 @@
+{
+  "name": "vibe-app-security-hardening-kit",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Executable security audit CLI, Supabase RLS hardening migrations, Stripe webhook idempotency patches, and Laravel/Node production readiness kit for AI-generated (vibe-coded) web apps.",
+  "bin": {
+    "vibe-audit": "./bin/vibe-audit.mjs"
+  },
+  "scripts": {
+    "demo": "node bin/vibe-audit.mjs examples/vulnerable-vibe-app",
+    "demo:md": "node bin/vibe-audit.mjs examples/vulnerable-vibe-app --markdown",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
