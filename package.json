@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Executable security audit CLI, Supabase RLS hardening migrations, Stripe webhook idempotency patches, and Laravel/Node production readiness kit for AI-generated (vibe-coded) web apps.",
+  "description": "Static security audit CLI, Supabase RLS SQL templates, Stripe webhook idempotency handlers, and Laravel/Node hardening checklist.",
   "bin": {
     "vibe-audit": "./bin/vibe-audit.mjs"
   },

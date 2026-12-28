@@ -29,20 +29,36 @@ function lineNumberAt(content, index) {
   return content.slice(0, index).split(/\r?\n/).length;
 }
 
-function scanSqlFile(relPath, content, findings) {
+/**
+ * Collects all tables with ENABLE ROW LEVEL SECURITY across every .sql file so
+ * multi-file Supabase migration folders (e.g. 001_tables.sql + 002_rls.sql)
+ * do not trigger false positives.
+ */
+function collectRlsEnabledTables(sqlFiles) {
+  const enabled = new Set();
+  const rlsRe = /ALTER\s+TABLE\s+(?:ONLY\s+)?(?:public\.)?["`]?([a-zA-Z0-9_]+)["`]?\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY/gi;
+  for (const { content } of sqlFiles) {
+    let match;
+    while ((match = rlsRe.exec(content)) !== null) {
+      enabled.add(match[1].toLowerCase());
+    }
+  }
+  return enabled;
+}
+
+function scanSqlFile(relPath, content, rlsEnabledTables, findings) {
   const createTableRe = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?["`]?([a-zA-Z0-9_]+)["`]?/gi;
   let match;
   while ((match = createTableRe.exec(content)) !== null) {
     const tableName = match[1];
-    const rlsRe = new RegExp(`ALTER\\s+TABLE\\s+(?:ONLY\\s+)?(?:public\\.)?["\`]?${tableName}["\`]?\\s+ENABLE\\s+ROW\\s+LEVEL\\s+SECURITY`, 'i');
-    if (!rlsRe.test(content)) {
+    if (!rlsEnabledTables.has(tableName.toLowerCase())) {
       findings.push({
         ruleId: 'SUPA-001',
         severity: 'CRITICAL',
         file: relPath,
         line: lineNumberAt(content, match.index),
         title: `Supabase table "${tableName}" created without Row Level Security (RLS)`,
-        detail: 'Unprotected public tables are directly readable/writable via the Supabase anon key (CVE-2025-48757 pattern).',
+        detail: 'Unprotected public tables can be read or modified via the Supabase anon key (CVE-2025-48757 pattern).',
         patchRef: 'patches/supabase/01_rls_hardening.sql',
       });
     }
@@ -56,14 +72,13 @@ function scanSqlFile(relPath, content, findings) {
       file: relPath,
       line: lineNumberAt(content, match.index),
       title: 'Overly permissive Supabase RLS policy using (true)',
-      detail: 'Policy grants unrestricted access across tenant rows. Scope predicates to auth.uid() or verified org membership.',
+      detail: 'Policy grants unrestricted row access across tenants. Scope predicates to auth.uid() or verified org membership.',
       patchRef: 'patches/supabase/01_rls_hardening.sql',
     });
   }
 }
 
 function scanSecretsAndEnv(relPath, content, findings) {
-  // Client-exposed secret env vars (Vite / Next / Nuxt public prefixes)
   const clientSecretRe = /\b(?:VITE|NEXT_PUBLIC|NUXT_PUBLIC)_[A-Z0-9_]*(?:SERVICE_ROLE|SECRET|PRIVATE_KEY|STRIPE_SECRET|OPENAI_API_KEY|ANTHROPIC_API_KEY)[A-Z0-9_]*\b/g;
   let match;
   while ((match = clientSecretRe.exec(content)) !== null) {
@@ -73,12 +88,11 @@ function scanSecretsAndEnv(relPath, content, findings) {
       file: relPath,
       line: lineNumberAt(content, match.index),
       title: `Secret variable exposed to browser bundle (${match[0]})`,
-      detail: 'Variables prefixed with VITE_/NEXT_PUBLIC_/NUXT_PUBLIC_ are inlined into client JS and visible to any visitor.',
-      patchRef: 'CHECKLIST.md#2-secrets--environment-hygiene',
+      detail: 'Variables prefixed with VITE_, NEXT_PUBLIC_, or NUXT_PUBLIC_ are inlined into client JS.',
+      patchRef: 'CHECKLIST.md#2-secrets-and-environment-hygiene',
     });
   }
 
-  // Hardcoded production API keys
   const secretTokenRe = /\b(?:sk_live_[A-Za-z0-9]{12,}|rk_live_[A-Za-z0-9]{12,}|sk-ant-[A-Za-z0-9_-]{12,}|sk-proj-[A-Za-z0-9_-]{12,})\b/g;
   while ((match = secretTokenRe.exec(content)) !== null) {
     findings.push({
@@ -87,12 +101,11 @@ function scanSecretsAndEnv(relPath, content, findings) {
       file: relPath,
       line: lineNumberAt(content, match.index),
       title: 'Hardcoded live API secret key detected in source',
-      detail: 'Rotate the leaked credential immediately and load secrets exclusively via server-side environment variables.',
-      patchRef: 'CHECKLIST.md#2-secrets--environment-hygiene',
+      detail: 'Rotate the leaked credential and load secrets exclusively from server-side environment variables.',
+      patchRef: 'CHECKLIST.md#2-secrets-and-environment-hygiene',
     });
   }
 
-  // APP_DEBUG=true
   const debugRe = /^\s*APP_DEBUG\s*=\s*true\b/gim;
   while ((match = debugRe.exec(content)) !== null) {
     findings.push({
@@ -101,14 +114,16 @@ function scanSecretsAndEnv(relPath, content, findings) {
       file: relPath,
       line: lineNumberAt(content, match.index),
       title: 'APP_DEBUG=true enabled in environment config',
-      detail: 'Exposes full stack traces, SQL queries, and server environment variables on unhandled exceptions.',
+      detail: 'Exposes full stack traces, SQL queries, and server environment variables on unhandled errors.',
       patchRef: 'patches/laravel/security-headers-and-throttle.php',
     });
   }
 }
 
 function scanStripeWebhooks(relPath, content, findings) {
-  const isWebhookFile = /webhook/i.test(relPath) || (/stripe/i.test(content) && /(checkout\.session\.completed|invoice\.paid|payment_intent\.succeeded)/i.test(content));
+  const isWebhookFile =
+    /webhook/i.test(relPath) ||
+    (/stripe/i.test(content) && /(checkout\.session\.completed|invoice\.paid|payment_intent\.succeeded)/i.test(content));
   if (!isWebhookFile) return;
 
   const hasSigVerify = /(constructEvent|Webhook::constructEvent|stripe-signature|verifyHeader)/i.test(content);
@@ -119,7 +134,7 @@ function scanStripeWebhooks(relPath, content, findings) {
       file: relPath,
       line: 1,
       title: 'Stripe webhook handler lacks HMAC signature verification',
-      detail: 'Without constructEvent() verification over the raw request body, attackers can forge paid checkout events.',
+      detail: 'Without constructEvent() over the raw request body, anyone can forge paid checkout events.',
       patchRef: relPath.endsWith('.php') ? 'patches/stripe/StripeWebhookController.php' : 'patches/stripe/webhook-idempotency.ts',
     });
   }
@@ -132,14 +147,13 @@ function scanStripeWebhooks(relPath, content, findings) {
       file: relPath,
       line: 1,
       title: 'Stripe webhook handler missing event idempotency guard',
-      detail: 'Stripe retries webhooks on timeouts; without deduplicating event.id, users get double credits, emails, or shipments.',
+      detail: 'Stripe retries webhooks on timeouts; without deduplicating event.id, users get double credits or shipments.',
       patchRef: relPath.endsWith('.php') ? 'patches/stripe/StripeWebhookController.php' : 'patches/stripe/webhook-idempotency.ts',
     });
   }
 }
 
 function scanCodePatterns(relPath, content, findings) {
-  // Raw SQL string interpolation
   const rawSqlRe = /(?:DB::(?:select|statement|raw)|\.query)\s*\(\s*(?:`[^`]*\$\{|["'][^"']*(?:SELECT|INSERT|UPDATE|DELETE)[^"']*["']\s*(?:\+|\.))/gi;
   let match;
   while ((match = rawSqlRe.exec(content)) !== null) {
@@ -149,12 +163,11 @@ function scanCodePatterns(relPath, content, findings) {
       file: relPath,
       line: lineNumberAt(content, match.index),
       title: 'Potential SQL injection via dynamic string interpolation/concatenation',
-      detail: 'Replace raw string interpolation with parameterized queries or ORM bindings.',
-      patchRef: 'CHECKLIST.md#4-laravel--nodejs-hardening',
+      detail: 'Use parameterized queries or ORM bindings instead of interpolating variables into SQL strings.',
+      patchRef: 'CHECKLIST.md#4-laravel-and-nodejs-hardening',
     });
   }
 
-  // Wildcard CORS + credentials
   const corsWildcardCreds =
     (/origin\s*:\s*['"]\*['"]/.test(content) && /credentials\s*:\s*true/.test(content)) ||
     (/allowed_origins['"]\s*=>\s*\[\s*['"]\*['"]\s*\]/.test(content) && /supports_credentials['"]\s*=>\s*true/.test(content));
@@ -170,7 +183,6 @@ function scanCodePatterns(relPath, content, findings) {
     });
   }
 
-  // Laravel $guarded = []
   const guardedEmptyRe = /\$guarded\s*=\s*\[\s*\]/g;
   while ((match = guardedEmptyRe.exec(content)) !== null) {
     findings.push({
@@ -179,8 +191,8 @@ function scanCodePatterns(relPath, content, findings) {
       file: relPath,
       line: lineNumberAt(content, match.index),
       title: 'Laravel Eloquent model disables mass-assignment protection ($guarded = [])',
-      detail: 'Define an explicit $fillable allowlist so attackers cannot inject columns like is_admin or role_id.',
-      patchRef: 'CHECKLIST.md#4-laravel--nodejs-hardening',
+      detail: 'Define an explicit $fillable allowlist so requests cannot overwrite sensitive columns like is_admin.',
+      patchRef: 'CHECKLIST.md#4-laravel-and-nodejs-hardening',
     });
   }
 }
@@ -198,8 +210,8 @@ function scanComposerJson(relPath, content, findings) {
         file: relPath,
         line: 1,
         title: `End-of-Life PHP constraint detected (${phpReq})`,
-        detail: 'PHP 8.2 security support ends Dec 31, 2026. Upgrade to PHP 8.3/8.4 to stay patched.',
-        patchRef: 'CHECKLIST.md#5-php-82-84--laravel-12-13-eol-readiness',
+        detail: 'PHP 8.2 security support ends Dec 31, 2026. Plan an upgrade to PHP 8.3 or 8.4.',
+        patchRef: 'CHECKLIST.md#5-php-82-to-84-and-laravel-12-to-13-eol-readiness',
       });
     }
 
@@ -210,8 +222,8 @@ function scanComposerJson(relPath, content, findings) {
         file: relPath,
         line: 1,
         title: `Outdated Laravel version detected (${laravelReq})`,
-        detail: 'Plan a zero-downtime upgrade path to Laravel 12/13 (Laravel 12 security support ends Feb 2027).',
-        patchRef: 'CHECKLIST.md#5-php-82-84--laravel-12-13-eol-readiness',
+        detail: 'Plan an upgrade path to Laravel 12/13 (Laravel 12 security support ends Feb 2027).',
+        patchRef: 'CHECKLIST.md#5-php-82-to-84-and-laravel-12-to-13-eol-readiness',
       });
     }
   } catch {
@@ -226,17 +238,22 @@ export function auditDirectory(targetDir) {
   }
 
   const files = fs.statSync(absTarget).isDirectory() ? walkFiles(absTarget) : [absTarget];
+  const fileEntries = files.map((filePath) => ({
+    filePath,
+    relPath: path.relative(absTarget, filePath).replace(/\\/g, '/') || path.basename(filePath),
+    ext: path.extname(filePath).toLowerCase(),
+    content: fs.readFileSync(filePath, 'utf8'),
+  }));
+
+  const sqlEntries = fileEntries.filter((e) => e.ext === '.sql');
+  const rlsEnabledTables = collectRlsEnabledTables(sqlEntries);
   const findings = [];
 
-  for (const filePath of files) {
-    const relPath = path.relative(absTarget, filePath).replace(/\\/g, '/') || path.basename(filePath);
-    const content = fs.readFileSync(filePath, 'utf8');
-    const ext = path.extname(filePath).toLowerCase();
-
+  for (const { filePath, relPath, ext, content } of fileEntries) {
     scanSecretsAndEnv(relPath, content, findings);
 
     if (ext === '.sql') {
-      scanSqlFile(relPath, content, findings);
+      scanSqlFile(relPath, content, rlsEnabledTables, findings);
     } else if (path.basename(filePath) === 'composer.json') {
       scanComposerJson(relPath, content, findings);
     } else if (['.ts', '.tsx', '.js', '.mjs', '.cjs', '.jsx', '.php'].includes(ext)) {
@@ -262,11 +279,11 @@ export function auditDirectory(targetDir) {
 
 export function formatMarkdownReport(report) {
   const lines = [];
-  lines.push('# Production Security Audit Report');
+  lines.push('# Security Audit Report');
   lines.push('');
   lines.push(`- **Scanned path:** \`${path.basename(report.target)}\``);
   lines.push(`- **Files analyzed:** ${report.scannedFiles}`);
-  lines.push(`- **Summary:** ${report.counts.CRITICAL} Critical · ${report.counts.HIGH} High · ${report.counts.MEDIUM} Medium`);
+  lines.push(`- **Summary:** ${report.counts.CRITICAL} Critical | ${report.counts.HIGH} High | ${report.counts.MEDIUM} Medium`);
   lines.push('');
   if (report.findings.length === 0) {
     lines.push('No automated high-risk patterns detected. Proceed with manual authorization and load testing.');

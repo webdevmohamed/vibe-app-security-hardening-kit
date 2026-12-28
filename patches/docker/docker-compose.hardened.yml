@@ -1,5 +1,5 @@
-# Hardened Production Docker Compose Reference
-# Enforces non-root execution, dropped capabilities, internal DB isolation, and healthchecks.
+# Hardened Docker Compose Reference
+# Runs the app container as non-root, drops Linux capabilities, keeps Postgres private, and adds healthchecks.
 
 services:
   app:
@@ -26,7 +26,7 @@ services:
   db:
     image: postgres:16-alpine
     restart: unless-stopped
-    # Note: NO public host port mapping — DB is reachable only on backend_private
+    # No host port mapping: Postgres is only reachable inside backend_private.
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
